@@ -5,6 +5,7 @@ default: build
 alias b := build
 alias t := test
 alias r := run
+alias l := lint
 
 build:
     mkdir -p build
@@ -16,3 +17,5 @@ run: build
 test:
     go test -v ./...
 
+lint:
+    golangci-lint run

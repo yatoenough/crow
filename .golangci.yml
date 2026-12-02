@@ -1,0 +1,17 @@
+version: "2"
+linters:
+  exclusions:
+    presets:
+      - comments
+  default: standard
+  enable:
+    - revive
+    - gosec
+    - errorlint
+  settings:
+    staticcheck:
+      checks: ["all", "-ST1000"]
+formatters:
+  enable:
+    - gofumpt
+    - goimports
