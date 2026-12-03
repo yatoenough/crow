@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -9,16 +10,20 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/yatoenough/crow/internal/config"
 	"github.com/yatoenough/crow/internal/server"
 )
 
 const shutdownTimeout = 10 * time.Second
 
 func main() {
+	cfg := config.Load(".env")
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	srv := server.New(":8080", http.NewServeMux())
+	addr := fmt.Sprintf(":%d", cfg.Port)
+	srv := server.New(addr, http.NewServeMux())
 
 	errCh := make(chan error, 1)
 	go func() {
