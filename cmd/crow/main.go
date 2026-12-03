@@ -2,8 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -11,13 +12,27 @@ import (
 	"time"
 
 	"github.com/yatoenough/crow/internal/config"
+	"github.com/yatoenough/crow/internal/logger"
 	"github.com/yatoenough/crow/internal/server"
 )
 
 const shutdownTimeout = 10 * time.Second
 
 func main() {
-	cfg := config.Load(".env")
+	if err := run(); err != nil {
+		slog.Error("fatal", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load(".env")
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	var lvl slog.LevelVar
+	slog.SetDefault(logger.NewLogger(cfg.EnvMode, &lvl))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -27,27 +42,28 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Println("server listening on :8080")
+		slog.Info("server listening", "addr", addr)
 		errCh <- srv.Start()
 	}()
 
 	select {
 	case err := <-errCh:
-		if err != nil {
-			log.Fatalf("server error: %v", err)
-		}
-		return
+		return fmt.Errorf("server: %w", err)
 	case <-ctx.Done():
-		log.Println("shutdown signal received")
+		stop()
+		slog.Info("shutdown signal received")
 	}
-
-	stop()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		log.Fatalf("graceful shutdown failed: %v", err)
+		return fmt.Errorf("graceful shutdown: %w", err)
 	}
-	log.Println("server stopped")
+	if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("server: %w", err)
+	}
+
+	slog.Info("server stopped")
+	return nil
 }
