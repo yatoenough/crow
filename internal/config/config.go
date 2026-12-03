@@ -6,8 +6,9 @@ import (
 )
 
 type Config struct {
-	EnvMode string `env:"ENV_MODE" envDefault:"production"`
-	Port    int    `env:"PORT" envDefault:"8080"`
+	EnvMode  string `env:"ENV_MODE" envDefault:"production"`
+	LogLevel string `env:"LOG_LEVEL" envDefault:"info"`
+	Port     int    `env:"PORT" envDefault:"8080"`
 }
 
 func Load(filename string) (*Config, error) {

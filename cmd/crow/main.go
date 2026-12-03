@@ -32,6 +32,10 @@ func run() error {
 	}
 
 	var lvl slog.LevelVar
+	if err := lvl.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
+		return fmt.Errorf("LOG_LEVEL=%q: %w", cfg.LogLevel, err)
+	}
+
 	slog.SetDefault(logger.NewLogger(cfg.EnvMode, &lvl))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
