@@ -82,7 +82,7 @@ func run() error {
 	}()
 
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
-	cronHandler := cron.NewHandler(database, sched, log)
+	cronHandler := cron.NewHandler(database, sched, logFiles, log)
 	srv := server.New(addr, log, cronHandler)
 
 	errCh := make(chan error, 1)

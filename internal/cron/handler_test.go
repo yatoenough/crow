@@ -123,11 +123,18 @@ func (f *fakeStore) ListJobs(context.Context) ([]Job, error) {
 	return append([]Job(nil), f.jobs...), nil
 }
 
-func newTestMux() *http.ServeMux {
-	h := NewHandler(&fakeStore{}, &fakeScheduler{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+func newTestEnv(t *testing.T) (*http.ServeMux, *fakeStore, *LogFiles) {
+	t.Helper()
+	logs, err := NewLogFiles(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logs.Close() })
+	store := &fakeStore{}
+	h := NewHandler(store, &fakeScheduler{}, logs, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
-	return mux
+	return mux, store, logs
 }
 
 func TestCreateJob(t *testing.T) {
@@ -147,7 +154,8 @@ func TestCreateJob(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			newTestMux().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/jobs", strings.NewReader(tt.body)))
+			mux, _, _ := newTestEnv(t)
+			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/jobs", strings.NewReader(tt.body)))
 			if rec.Code != tt.want {
 				t.Fatalf("status = %d, want %d (body %s)", rec.Code, tt.want, rec.Body)
 			}
@@ -159,7 +167,7 @@ func TestCreateJob(t *testing.T) {
 }
 
 func TestListJobs(t *testing.T) {
-	mux := newTestMux()
+	mux, _, _ := newTestEnv(t)
 
 	empty := httptest.NewRecorder()
 	mux.ServeHTTP(empty, httptest.NewRequest(http.MethodGet, "/jobs", nil))
@@ -186,5 +194,78 @@ func TestListJobs(t *testing.T) {
 	}
 	if len(resp.Jobs) != 2 {
 		t.Fatalf("got %d jobs, want 2", len(resp.Jobs))
+	}
+}
+
+func TestJobLogs(t *testing.T) {
+	mux, store, logs := newTestEnv(t)
+	ctx := context.Background()
+	base := time.Now().UTC()
+
+	_ = store.CreateJob(ctx, Job{ID: "j", Name: "j", Schedule: "@daily", Command: "true", CreatedAt: base})
+	for i, out := range []string{"first", "second", "third"} {
+		id := "r" + string(rune('1'+i))
+		rel := logs.RelPath("j", id)
+		f, err := logs.Create(rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString(out)
+		_ = f.Close()
+		_ = store.CreateRun(ctx, Run{ID: id, JobID: "j", Status: RunSucceeded, StartedAt: base.Add(time.Duration(i) * time.Second), LogFile: rel})
+	}
+
+	get := func(url string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url, nil))
+		return rec
+	}
+
+	rec := get("/jobs/j/logs?limit=2")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body)
+	}
+	var resp struct {
+		Runs []struct {
+			ID     string `json:"id"`
+			Output string `json:"output"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Runs) != 2 || resp.Runs[0].ID != "r3" || resp.Runs[0].Output != "third" || resp.Runs[1].Output != "second" {
+		t.Fatalf("unexpected runs: %+v", resp.Runs)
+	}
+
+	if rec := get("/jobs/j/logs"); !strings.Contains(rec.Body.String(), `"first"`) {
+		t.Fatalf("default limit should include all 3 runs: %s", rec.Body)
+	}
+	if rec := get("/jobs/missing/logs"); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing job: status = %d", rec.Code)
+	}
+	for _, bad := range []string{"0", "101", "abc", "-1"} {
+		if rec := get("/jobs/j/logs?limit=" + bad); rec.Code != http.StatusBadRequest {
+			t.Fatalf("limit=%s: status = %d, want 400", bad, rec.Code)
+		}
+	}
+}
+
+func TestJobLogsEmptyAndMissingFile(t *testing.T) {
+	mux, store, _ := newTestEnv(t)
+	ctx := context.Background()
+	_ = store.CreateJob(ctx, Job{ID: "j", Name: "j", Schedule: "@daily", Command: "true", CreatedAt: time.Now()})
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/jobs/j/logs", nil))
+	if !strings.Contains(rec.Body.String(), `"runs":[]`) {
+		t.Fatalf("no runs should give [], got %s", rec.Body)
+	}
+
+	_ = store.CreateRun(ctx, Run{ID: "r", JobID: "j", Status: RunSucceeded, StartedAt: time.Now(), LogFile: "j/gone.log"})
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/jobs/j/logs", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"output":""`) {
+		t.Fatalf("missing file should give empty output: %d %s", rec.Code, rec.Body)
 	}
 }

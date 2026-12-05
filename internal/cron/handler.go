@@ -4,13 +4,21 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
 
-const maxBodyBytes = 1 << 20
+const (
+	maxBodyBytes = 1 << 20
+
+	defaultLogRuns = 10
+	maxLogRuns     = 100
+	maxOutputBytes = 64 << 10
+)
 
 // JobScheduler is what the handler needs to start running newly registered jobs.
 type JobScheduler interface {
@@ -20,16 +28,18 @@ type JobScheduler interface {
 type Handler struct {
 	store Store
 	sched JobScheduler
+	logs  *LogFiles
 	log   *slog.Logger
 }
 
-func NewHandler(store Store, sched JobScheduler, log *slog.Logger) *Handler {
-	return &Handler{store: store, sched: sched, log: log}
+func NewHandler(store Store, sched JobScheduler, logs *LogFiles, log *slog.Logger) *Handler {
+	return &Handler{store: store, sched: sched, logs: logs, log: log}
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /jobs", h.create)
 	mux.HandleFunc("GET /jobs", h.list)
+	mux.HandleFunc("GET /jobs/{id}/logs", h.logsOf)
 }
 
 type createRequest struct {
@@ -101,6 +111,56 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 		jobs = []Job{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
+}
+
+type runResponse struct {
+	Run
+	Output          string `json:"output"`
+	OutputTruncated bool   `json:"output_truncated"`
+}
+
+func (h *Handler) logsOf(w http.ResponseWriter, r *http.Request) {
+	limit := defaultLogRuns
+	if v := r.URL.Query().Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > maxLogRuns {
+			writeError(w, http.StatusBadRequest, "limit must be an integer between 1 and "+strconv.Itoa(maxLogRuns))
+			return
+		}
+		limit = n
+	}
+
+	id := r.PathValue("id")
+	if _, err := h.store.GetJob(r.Context(), id); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		h.log.ErrorContext(r.Context(), "get job", "job_id", id, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	runs, err := h.store.ListRuns(r.Context(), id, limit)
+	if err != nil {
+		h.log.ErrorContext(r.Context(), "list runs", "job_id", id, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	out := make([]runResponse, 0, len(runs))
+	for _, run := range runs {
+		resp := runResponse{Run: run}
+		if run.LogFile != "" {
+			output, truncated, err := h.logs.Read(run.LogFile, maxOutputBytes)
+			if err != nil {
+				h.log.WarnContext(r.Context(), "read run log", "run_id", run.ID, "err", err)
+			}
+			resp.Output, resp.OutputTruncated = output, truncated
+		}
+		out = append(out, resp)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": out})
 }
 
 func newID() (string, error) {
