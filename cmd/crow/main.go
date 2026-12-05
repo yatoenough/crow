@@ -5,14 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/yatoenough/crow/internal/config"
 	"github.com/yatoenough/crow/internal/cron"
+	"github.com/yatoenough/crow/internal/db"
 	"github.com/yatoenough/crow/internal/logger"
 	"github.com/yatoenough/crow/internal/server"
 )
@@ -43,8 +47,18 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	addr := fmt.Sprintf(":%d", cfg.Port)
-	cronHandler := cron.NewHandler(cron.NewMemoryStore(), log)
+	database, err := db.Open(ctx, filepath.Join(cfg.DataDir, "crow.db"))
+	if err != nil {
+		return fmt.Errorf("open db: %w", err)
+	}
+	defer func() {
+		if err := database.Close(); err != nil {
+			slog.Error("close db", "err", err)
+		}
+	}()
+
+	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
+	cronHandler := cron.NewHandler(database, log)
 	srv := server.New(addr, log, cronHandler)
 
 	errCh := make(chan error, 1)

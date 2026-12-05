@@ -1,17 +1,48 @@
 package cron
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
+type fakeStore struct {
+	mu   sync.Mutex
+	jobs []Job
+}
+
+func (f *fakeStore) CreateJob(_ context.Context, j Job) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.jobs = append(f.jobs, j)
+	return nil
+}
+
+func (f *fakeStore) GetJob(_ context.Context, id string) (Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, j := range f.jobs {
+		if j.ID == id {
+			return j, nil
+		}
+	}
+	return Job{}, ErrNotFound
+}
+
+func (f *fakeStore) ListJobs(context.Context) ([]Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]Job(nil), f.jobs...), nil
+}
+
 func newTestMux() *http.ServeMux {
-	h := NewHandler(NewMemoryStore(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h := NewHandler(&fakeStore{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
 	return mux

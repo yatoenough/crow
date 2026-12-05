@@ -80,7 +80,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 		Command:   req.Command,
 		CreatedAt: time.Now().UTC(),
 	}
-	if err := h.store.Create(r.Context(), job); err != nil {
+	if err := h.store.CreateJob(r.Context(), job); err != nil {
 		h.log.ErrorContext(r.Context(), "store job", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -91,7 +91,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
-	jobs, err := h.store.List(r.Context())
+	jobs, err := h.store.ListJobs(r.Context())
 	if err != nil {
 		h.log.ErrorContext(r.Context(), "list jobs", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
