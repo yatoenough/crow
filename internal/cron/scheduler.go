@@ -15,7 +15,13 @@ import (
 
 const killWaitDelay = 5 * time.Second
 
-var errJobDeleted = errors.New("job deleted")
+var (
+	errJobDeleted = errors.New("job deleted")
+
+	ErrAlreadyActive = errors.New("job is already queued or running")
+	ErrQueueFull     = errors.New("queue is full")
+	ErrStopping      = errors.New("scheduler is stopping")
+)
 
 type SchedulerConfig struct {
 	Workers     int
@@ -169,22 +175,42 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 	}
 }
 
+// Trigger queues one run of a scheduled job right now, outside its cron schedule.
+// It fails with ErrAlreadyActive, ErrQueueFull, ErrStopping or ErrNotFound.
+func (s *Scheduler) Trigger(job Job) error {
+	return s.tryEnqueue(job)
+}
+
+// enqueue is the cron tick: errors are logged, there is nobody to report them to.
 func (s *Scheduler) enqueue(job Job) {
+	switch err := s.tryEnqueue(job); {
+	case err == nil, errors.Is(err, ErrStopping), errors.Is(err, ErrNotFound):
+	case errors.Is(err, ErrAlreadyActive):
+		s.log.Warn("job still queued or running, skipping tick", "job_id", job.ID)
+	default:
+		s.log.Warn("dropping run", "job_id", job.ID, "err", err)
+	}
+}
+
+func (s *Scheduler) tryEnqueue(job Job) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.stopping {
-		return
+		return ErrStopping
+	}
+	if _, scheduled := s.entries[job.ID]; !scheduled {
+		return ErrNotFound
 	}
 	if _, busy := s.inflight[job.ID]; busy {
-		s.log.Warn("job still queued or running, skipping tick", "job_id", job.ID)
-		return
+		return ErrAlreadyActive
 	}
 	select {
 	case s.queue <- job:
 		s.inflight[job.ID] = struct{}{}
+		return nil
 	default:
-		s.log.Warn("queue full, dropping run", "job_id", job.ID)
+		return ErrQueueFull
 	}
 }
 

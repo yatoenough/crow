@@ -25,6 +25,8 @@ type JobScheduler interface {
 	// Add schedules a job, replacing its previous schedule.
 	Add(job Job) error
 	Remove(jobID string)
+	// Trigger queues a run now, returning ErrAlreadyActive, ErrQueueFull or ErrStopping when it can't.
+	Trigger(job Job) error
 }
 
 type Handler struct {
@@ -43,6 +45,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /jobs", h.list)
 	mux.HandleFunc("PATCH /jobs/{id}", h.patch)
 	mux.HandleFunc("DELETE /jobs/{id}", h.delete)
+	mux.HandleFunc("POST /jobs/{id}/run", h.run)
 	mux.HandleFunc("GET /jobs/{id}/logs", h.logsOf)
 }
 
@@ -199,6 +202,29 @@ func (h *Handler) delete(w http.ResponseWriter, r *http.Request) {
 		h.log.WarnContext(r.Context(), "remove job logs", "job_id", id, "err", err)
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// run queues an immediate run. It returns once the run is queued, not when it finishes;
+// the result shows up in the job's logs.
+func (h *Handler) run(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	job, err := h.store.GetJob(r.Context(), id)
+	if err != nil {
+		h.writeStoreError(w, r, "get job", id, err)
+		return
+	}
+
+	switch err := h.sched.Trigger(job); {
+	case err == nil:
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "queued"})
+	case errors.Is(err, ErrAlreadyActive):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, ErrQueueFull), errors.Is(err, ErrStopping):
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+	default:
+		h.writeStoreError(w, r, "trigger job", id, err)
+	}
 }
 
 // writeStoreError maps ErrNotFound to 404 and anything else to a logged 500.

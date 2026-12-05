@@ -89,9 +89,21 @@ func (f *fakeStore) AbortRunningRuns(_ context.Context, reason string, at time.T
 }
 
 type fakeScheduler struct {
-	mu      sync.Mutex
-	added   []Job
-	removed []string
+	mu         sync.Mutex
+	added      []Job
+	removed    []string
+	triggered  []Job
+	triggerErr error
+}
+
+func (f *fakeScheduler) Trigger(j Job) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.triggerErr != nil {
+		return f.triggerErr
+	}
+	f.triggered = append(f.triggered, j)
+	return nil
 }
 
 func (f *fakeScheduler) Remove(id string) {
@@ -424,5 +436,47 @@ func TestDeleteJob(t *testing.T) {
 	}
 	if rec := do(mux, http.MethodGet, "/jobs/j/logs", ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("logs of deleted job status = %d", rec.Code)
+	}
+}
+
+func TestRunJobNow(t *testing.T) {
+	mux, store, _, sched := newTestEnvSched(t)
+	job := seedJob(t, store)
+
+	rec := do(mux, http.MethodPost, "/jobs/j/run", "")
+	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), "queued") {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body)
+	}
+	if len(sched.triggered) != 1 || sched.triggered[0] != job {
+		t.Fatalf("triggered = %+v", sched.triggered)
+	}
+
+	if rec := do(mux, http.MethodPost, "/jobs/missing/run", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown job status = %d", rec.Code)
+	}
+}
+
+func TestRunJobNowRefusals(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"already active", ErrAlreadyActive, http.StatusConflict},
+		{"queue full", ErrQueueFull, http.StatusServiceUnavailable},
+		{"stopping", ErrStopping, http.StatusServiceUnavailable},
+		{"not scheduled", ErrNotFound, http.StatusNotFound},
+		{"unexpected", errors.New("boom"), http.StatusInternalServerError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mux, store, _, sched := newTestEnvSched(t)
+			seedJob(t, store)
+			sched.triggerErr = tt.err
+
+			if rec := do(mux, http.MethodPost, "/jobs/j/run", ""); rec.Code != tt.want {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tt.want, rec.Body)
+			}
+		})
 	}
 }

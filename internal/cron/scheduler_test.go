@@ -2,6 +2,7 @@ package cron
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -275,5 +276,57 @@ func TestSchedulerSkipsQueuedRunOfRemovedJob(t *testing.T) {
 
 	if runs, _ := f.store.ListRuns(context.Background(), "doomed", 10); len(runs) != 0 {
 		t.Fatalf("removed job ran anyway: %+v", runs)
+	}
+}
+
+func TestSchedulerTrigger(t *testing.T) {
+	f := newSched(t, SchedulerConfig{Workers: 1, QueueSize: 1})
+	add := func(id, cmd string) Job {
+		j := Job{ID: id, Schedule: "@yearly", Command: cmd}
+		if err := f.sched.Add(j); err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+
+	// An unscheduled job can't be triggered.
+	if err := f.sched.Trigger(Job{ID: "ghost", Command: "true"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unscheduled Trigger = %v, want ErrNotFound", err)
+	}
+
+	busy := add("busy", "sleep 0.5")
+	if err := f.sched.Trigger(busy); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // the single worker is now running it
+
+	if err := f.sched.Trigger(busy); !errors.Is(err, ErrAlreadyActive) {
+		t.Fatalf("second Trigger = %v, want ErrAlreadyActive", err)
+	}
+	if err := f.sched.Trigger(add("queued", "echo hi")); err != nil {
+		t.Fatalf("queueing behind a busy worker: %v", err)
+	}
+	if err := f.sched.Trigger(add("overflow", "true")); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("Trigger on a full queue = %v, want ErrQueueFull", err)
+	}
+
+	f.waitFinished(t, "queued", 1)
+	f.waitIdle(t)
+	if runs, _ := f.store.ListRuns(context.Background(), "overflow", 10); len(runs) != 0 {
+		t.Fatal("a refused Trigger must not run")
+	}
+	if err := f.sched.Trigger(busy); err != nil {
+		t.Fatalf("Trigger after the job finished: %v", err)
+	}
+}
+
+func TestSchedulerTriggerWhileStopping(t *testing.T) {
+	f := newSched(t, SchedulerConfig{})
+	job := Job{ID: "j9", Schedule: "@yearly", Command: "true"}
+	_ = f.sched.Add(job)
+	_ = f.sched.Stop(context.Background())
+
+	if err := f.sched.Trigger(job); !errors.Is(err, ErrStopping) {
+		t.Fatalf("Trigger = %v, want ErrStopping", err)
 	}
 }

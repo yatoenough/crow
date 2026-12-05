@@ -52,6 +52,9 @@ curl 'localhost:8080/jobs/<id>/logs?limit=5'  # most recent runs (default 10, ma
 # change one or more of name / schedule / command; fields you leave out stay as they are
 curl -XPATCH localhost:8080/jobs/<id> -d '{"schedule":"*/10 * * * *"}'
 
+# run a job now, outside its schedule (202 once queued; 409 if it is already queued or running)
+curl -XPOST localhost:8080/jobs/<id>/run
+
 # delete a job: unschedules it, cancels a run in progress, removes its runs and log files
 curl -XDELETE localhost:8080/jobs/<id>
 ```
