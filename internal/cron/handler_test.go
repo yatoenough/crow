@@ -7,14 +7,96 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeStore struct {
 	mu   sync.Mutex
 	jobs []Job
+	runs []Run
+}
+
+func (f *fakeStore) CreateRun(_ context.Context, r Run) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.runs = append(f.runs, r)
+	return nil
+}
+
+func (f *fakeStore) FinishRun(_ context.Context, id string, st RunStatus, code *int, msg string, at time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.runs {
+		if f.runs[i].ID == id {
+			f.runs[i].Status, f.runs[i].ExitCode, f.runs[i].Error, f.runs[i].FinishedAt = st, code, msg, &at
+			return nil
+		}
+	}
+	return ErrNotFound
+}
+
+// ListRuns returns runs newest first.
+func (f *fakeStore) ListRuns(_ context.Context, jobID string, limit int) ([]Run, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := []Run{}
+	for _, r := range f.runs {
+		if r.JobID == jobID {
+			out = append(out, r)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt.After(out[j].StartedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (f *fakeStore) PruneRuns(_ context.Context, jobID string, keep int) ([]Run, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var mine, rest, pruned []Run
+	for _, r := range f.runs {
+		if r.JobID == jobID && r.Status != RunRunning {
+			mine = append(mine, r)
+		} else {
+			rest = append(rest, r)
+		}
+	}
+	sort.SliceStable(mine, func(i, j int) bool { return mine[i].StartedAt.After(mine[j].StartedAt) })
+	if len(mine) > keep {
+		pruned = mine[keep:]
+		mine = mine[:keep]
+	}
+	f.runs = append(rest, mine...)
+	return pruned, nil
+}
+
+func (f *fakeStore) AbortRunningRuns(_ context.Context, reason string, at time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.runs {
+		if f.runs[i].Status == RunRunning {
+			f.runs[i].Status, f.runs[i].Error, f.runs[i].FinishedAt = RunFailed, reason, &at
+		}
+	}
+	return nil
+}
+
+type fakeScheduler struct {
+	mu    sync.Mutex
+	added []Job
+}
+
+func (f *fakeScheduler) Add(j Job) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.added = append(f.added, j)
+	return nil
 }
 
 func (f *fakeStore) CreateJob(_ context.Context, j Job) error {
@@ -42,7 +124,7 @@ func (f *fakeStore) ListJobs(context.Context) ([]Job, error) {
 }
 
 func newTestMux() *http.ServeMux {
-	h := NewHandler(&fakeStore{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h := NewHandler(&fakeStore{}, &fakeScheduler{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
 	return mux

@@ -1,0 +1,209 @@
+package cron
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+)
+
+type schedFixture struct {
+	store *fakeStore
+	logs  *LogFiles
+	sched *Scheduler
+}
+
+func newSched(t *testing.T, cfg SchedulerConfig) *schedFixture {
+	t.Helper()
+	logs, err := NewLogFiles(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logs.Close() })
+
+	if cfg.Workers == 0 {
+		cfg.Workers = 2
+	}
+	if cfg.QueueSize == 0 {
+		cfg.QueueSize = 10
+	}
+	if cfg.JobTimeout == 0 {
+		cfg.JobTimeout = 10 * time.Second
+	}
+	if cfg.MaxLogBytes == 0 {
+		cfg.MaxLogBytes = 1 << 20
+	}
+	if cfg.Retention == 0 {
+		cfg.Retention = 50
+	}
+
+	store := &fakeStore{}
+	sched := NewScheduler(store, logs, slog.New(slog.NewTextHandler(io.Discard, nil)), cfg)
+	if err := sched.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = sched.Stop(ctx)
+	})
+	return &schedFixture{store: store, logs: logs, sched: sched}
+}
+
+func (f *schedFixture) waitFinished(t *testing.T, jobID string, n int) []Run {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		runs, _ := f.store.ListRuns(context.Background(), jobID, 100)
+		done := 0
+		for _, r := range runs {
+			if r.Status != RunRunning {
+				done++
+			}
+		}
+		if done >= n {
+			return runs
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d finished runs of %s", n, jobID)
+	return nil
+}
+
+// waitIdle waits until no job is queued or running (including post-run pruning).
+func (f *schedFixture) waitIdle(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		f.sched.mu.Lock()
+		n := len(f.sched.inflight)
+		f.sched.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("scheduler never became idle")
+}
+
+func TestSchedulerRunsJobAndCapturesOutput(t *testing.T) {
+	f := newSched(t, SchedulerConfig{})
+	job := Job{ID: "j1", Command: `echo out; echo err >&2; echo "id=$CROW_JOB_ID"`}
+
+	f.sched.enqueue(job)
+	runs := f.waitFinished(t, "j1", 1)
+
+	r := runs[0]
+	if r.Status != RunSucceeded || r.ExitCode == nil || *r.ExitCode != 0 {
+		t.Fatalf("run = %+v", r)
+	}
+	out, truncated, err := f.logs.Read(r.LogFile, 1<<16)
+	if err != nil || truncated {
+		t.Fatalf("Read: %v truncated=%v", err, truncated)
+	}
+	for _, want := range []string{"out", "err", "id=j1"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output %q missing %q", out, want)
+		}
+	}
+}
+
+func TestSchedulerRecordsFailure(t *testing.T) {
+	f := newSched(t, SchedulerConfig{})
+	f.sched.enqueue(Job{ID: "j2", Command: "exit 3"})
+
+	r := f.waitFinished(t, "j2", 1)[0]
+	if r.Status != RunFailed || r.ExitCode == nil || *r.ExitCode != 3 {
+		t.Fatalf("run = %+v", r)
+	}
+}
+
+func TestSchedulerTimeoutKillsProcessGroup(t *testing.T) {
+	f := newSched(t, SchedulerConfig{JobTimeout: 200 * time.Millisecond})
+
+	start := time.Now()
+	f.sched.enqueue(Job{ID: "j3", Command: "sleep 30; echo done"})
+	r := f.waitFinished(t, "j3", 1)[0]
+
+	if r.Status != RunFailed || !strings.Contains(r.Error, "timed out") {
+		t.Fatalf("run = %+v", r)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("took %s; child process was not killed", time.Since(start))
+	}
+}
+
+func TestSchedulerSkipsOverlappingRuns(t *testing.T) {
+	f := newSched(t, SchedulerConfig{})
+	job := Job{ID: "j4", Command: "sleep 0.3"}
+
+	f.sched.enqueue(job)
+	f.sched.enqueue(job) // still in flight, must be skipped
+	f.waitIdle(t)
+
+	if runs, _ := f.store.ListRuns(context.Background(), "j4", 10); len(runs) != 1 {
+		t.Fatalf("got %d runs, want 1", len(runs))
+	}
+}
+
+func TestSchedulerPrunesOldRunsAndFiles(t *testing.T) {
+	f := newSched(t, SchedulerConfig{Retention: 2, Workers: 1})
+	job := Job{ID: "j5", Command: "true"}
+
+	var first string
+	for i := range 4 {
+		f.sched.enqueue(job)
+		f.waitIdle(t)
+		if i == 0 {
+			runs, _ := f.store.ListRuns(context.Background(), "j5", 1)
+			first = runs[0].LogFile
+		}
+	}
+
+	runs, _ := f.store.ListRuns(context.Background(), "j5", 100)
+	if len(runs) != 2 {
+		t.Fatalf("kept %d runs, want 2", len(runs))
+	}
+	if out, _, err := f.logs.Read(first, 100); err != nil || out != "" {
+		t.Fatalf("pruned log file should be gone, got %q, %v", out, err)
+	}
+}
+
+func TestSchedulerStartAbortsStaleRuns(t *testing.T) {
+	logs, _ := NewLogFiles(t.TempDir())
+	t.Cleanup(func() { _ = logs.Close() })
+	store := &fakeStore{runs: []Run{{ID: "old", JobID: "x", Status: RunRunning}}}
+
+	s := NewScheduler(store, logs, slog.New(slog.NewTextHandler(io.Discard, nil)),
+		SchedulerConfig{Workers: 1, QueueSize: 1, JobTimeout: time.Second, MaxLogBytes: 10, Retention: 1})
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Stop(context.Background())
+
+	if got := store.runs[0]; got.Status != RunFailed || got.Error == "" {
+		t.Fatalf("stale run not aborted: %+v", got)
+	}
+}
+
+func TestSchedulerStopKillsRunningJobsAfterDeadline(t *testing.T) {
+	f := newSched(t, SchedulerConfig{})
+	f.sched.enqueue(Job{ID: "j6", Command: "sleep 30; echo done"})
+	time.Sleep(200 * time.Millisecond) // let the worker pick it up
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := f.sched.Stop(ctx); err == nil {
+		t.Fatal("Stop should report the deadline was hit")
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("Stop took %s", time.Since(start))
+	}
+	r := f.waitFinished(t, "j6", 1)[0]
+	if r.Status != RunFailed || !strings.Contains(r.Error, "shutdown") {
+		t.Fatalf("run = %+v", r)
+	}
+}

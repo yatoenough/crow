@@ -57,8 +57,32 @@ func run() error {
 		}
 	}()
 
+	logFiles, err := cron.NewLogFiles(filepath.Join(cfg.DataDir, "logs"))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = logFiles.Close() }()
+
+	sched := cron.NewScheduler(database, logFiles, log, cron.SchedulerConfig{
+		Workers:     cfg.Workers,
+		QueueSize:   cfg.QueueSize,
+		JobTimeout:  cfg.JobTimeout,
+		MaxLogBytes: cfg.MaxLogBytes,
+		Retention:   cfg.LogRetention,
+	})
+	if err := sched.Start(ctx); err != nil {
+		return fmt.Errorf("start scheduler: %w", err)
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := sched.Stop(stopCtx); err != nil {
+			slog.Error("stop scheduler", "err", err)
+		}
+	}()
+
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
-	cronHandler := cron.NewHandler(database, log)
+	cronHandler := cron.NewHandler(database, sched, log)
 	srv := server.New(addr, log, cronHandler)
 
 	errCh := make(chan error, 1)

@@ -8,27 +8,23 @@ import (
 	"net/http"
 	"strings"
 	"time"
-
-	robfigcron "github.com/robfig/cron/v3"
 )
 
 const maxBodyBytes = 1 << 20
 
-type Handler struct {
-	store  Store
-	log    *slog.Logger
-	parser robfigcron.Parser
+// JobScheduler is what the handler needs to start running newly registered jobs.
+type JobScheduler interface {
+	Add(job Job) error
 }
 
-func NewHandler(store Store, log *slog.Logger) *Handler {
-	return &Handler{
-		store: store,
-		log:   log,
-		parser: robfigcron.NewParser(
-			robfigcron.Minute | robfigcron.Hour | robfigcron.Dom |
-				robfigcron.Month | robfigcron.Dow | robfigcron.Descriptor,
-		),
-	}
+type Handler struct {
+	store Store
+	sched JobScheduler
+	log   *slog.Logger
+}
+
+func NewHandler(store Store, sched JobScheduler, log *slog.Logger) *Handler {
+	return &Handler{store: store, sched: sched, log: log}
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
@@ -61,7 +57,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "name, schedule and command are required")
 		return
 	}
-	if _, err := h.parser.Parse(req.Schedule); err != nil {
+	if _, err := scheduleParser.Parse(req.Schedule); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid schedule: "+err.Error())
 		return
 	}
@@ -84,6 +80,10 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 		h.log.ErrorContext(r.Context(), "store job", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
+	}
+
+	if err := h.sched.Add(job); err != nil {
+		h.log.ErrorContext(r.Context(), "schedule job", "job_id", job.ID, "err", err)
 	}
 
 	w.Header().Set("Location", "/jobs/"+job.ID)
