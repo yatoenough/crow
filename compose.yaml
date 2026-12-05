@@ -1,0 +1,15 @@
+services:
+  crow:
+    build: .
+    image: crow:latest
+    restart: unless-stopped
+    # crow has no authentication and runs arbitrary shell commands:
+    # keep it bound to localhost, or put a reverse proxy with auth in front.
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - crow-data:/data
+    stop_grace_period: 30s
+
+volumes:
+  crow-data:
