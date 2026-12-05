@@ -48,6 +48,12 @@ curl -XPOST localhost:8080/jobs -d '{"name":"backup","schedule":"0 3 * * *","com
 
 curl localhost:8080/jobs                      # list jobs
 curl 'localhost:8080/jobs/<id>/logs?limit=5'  # most recent runs (default 10, max 100), newest first, with output
+
+# change one or more of name / schedule / command; fields you leave out stay as they are
+curl -XPATCH localhost:8080/jobs/<id> -d '{"schedule":"*/10 * * * *"}'
+
+# delete a job: unschedules it, cancels a run in progress, removes its runs and log files
+curl -XDELETE localhost:8080/jobs/<id>
 ```
 
 A job never overlaps with itself: if a run is still going (or queued) when the next tick

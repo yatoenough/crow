@@ -3,6 +3,7 @@ package cron
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -88,8 +89,15 @@ func (f *fakeStore) AbortRunningRuns(_ context.Context, reason string, at time.T
 }
 
 type fakeScheduler struct {
-	mu    sync.Mutex
-	added []Job
+	mu      sync.Mutex
+	added   []Job
+	removed []string
+}
+
+func (f *fakeScheduler) Remove(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removed = append(f.removed, id)
 }
 
 func (f *fakeScheduler) Add(j Job) error {
@@ -148,6 +156,11 @@ func (f *fakeStore) ListJobs(context.Context) ([]Job, error) {
 }
 
 func newTestEnv(t *testing.T) (*http.ServeMux, *fakeStore, *LogFiles) {
+	mux, store, logs, _ := newTestEnvSched(t)
+	return mux, store, logs
+}
+
+func newTestEnvSched(t *testing.T) (*http.ServeMux, *fakeStore, *LogFiles, *fakeScheduler) {
 	t.Helper()
 	logs, err := NewLogFiles(t.TempDir())
 	if err != nil {
@@ -155,10 +168,11 @@ func newTestEnv(t *testing.T) (*http.ServeMux, *fakeStore, *LogFiles) {
 	}
 	t.Cleanup(func() { _ = logs.Close() })
 	store := &fakeStore{}
-	h := NewHandler(store, &fakeScheduler{}, logs, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	sched := &fakeScheduler{}
+	h := NewHandler(store, sched, logs, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
-	return mux, store, logs
+	return mux, store, logs, sched
 }
 
 func TestCreateJob(t *testing.T) {
@@ -291,5 +305,124 @@ func TestJobLogsEmptyAndMissingFile(t *testing.T) {
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/jobs/j/logs", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"output":""`) {
 		t.Fatalf("missing file should give empty output: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func do(mux *http.ServeMux, method, url, body string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(method, url, strings.NewReader(body)))
+	return rec
+}
+
+func seedJob(t *testing.T, store *fakeStore) Job {
+	t.Helper()
+	job := Job{ID: "j", Name: "orig", Schedule: "@daily", Command: "echo orig", CreatedAt: time.Now().UTC()}
+	if err := store.CreateJob(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	return job
+}
+
+func TestPatchJob(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want Job // expected stored job on success
+	}{
+		{"name only", `{"name":"renamed"}`, Job{Name: "renamed", Schedule: "@daily", Command: "echo orig"}},
+		{"schedule only", `{"schedule":"*/5 * * * *"}`, Job{Name: "orig", Schedule: "*/5 * * * *", Command: "echo orig"}},
+		{"command only", `{"command":"  echo new  "}`, Job{Name: "orig", Schedule: "@daily", Command: "echo new"}},
+		{"several", `{"name":"n","command":"c"}`, Job{Name: "n", Schedule: "@daily", Command: "c"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mux, store, _, sched := newTestEnvSched(t)
+			orig := seedJob(t, store)
+
+			rec := do(mux, http.MethodPatch, "/jobs/j", tt.body)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d: %s", rec.Code, rec.Body)
+			}
+			var got Job
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Name != tt.want.Name || got.Schedule != tt.want.Schedule || got.Command != tt.want.Command ||
+				got.ID != "j" || !got.CreatedAt.Equal(orig.CreatedAt) {
+				t.Fatalf("response = %+v, want %+v", got, tt.want)
+			}
+			stored, _ := store.GetJob(context.Background(), "j")
+			if stored.Name != tt.want.Name || stored.Command != tt.want.Command || stored.Schedule != tt.want.Schedule {
+				t.Fatalf("stored = %+v", stored)
+			}
+			if len(sched.added) != 1 || sched.added[0].Schedule != tt.want.Schedule {
+				t.Fatalf("scheduler not updated: %+v", sched.added)
+			}
+		})
+	}
+}
+
+func TestPatchJobRejects(t *testing.T) {
+	tests := []struct {
+		name, url, body string
+		want            int
+	}{
+		{"empty object", "/jobs/j", `{}`, http.StatusBadRequest},
+		{"bad json", "/jobs/j", `{`, http.StatusBadRequest},
+		{"unknown field", "/jobs/j", `{"id":"x"}`, http.StatusBadRequest},
+		{"blank name", "/jobs/j", `{"name":"  "}`, http.StatusBadRequest},
+		{"blank command", "/jobs/j", `{"command":""}`, http.StatusBadRequest},
+		{"bad schedule", "/jobs/j", `{"schedule":"nope"}`, http.StatusBadRequest},
+		{"unknown job", "/jobs/missing", `{"name":"x"}`, http.StatusNotFound},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mux, store, _, sched := newTestEnvSched(t)
+			orig := seedJob(t, store)
+
+			if rec := do(mux, http.MethodPatch, tt.url, tt.body); rec.Code != tt.want {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tt.want, rec.Body)
+			}
+			if stored, _ := store.GetJob(context.Background(), "j"); stored != orig {
+				t.Fatalf("job changed by a rejected patch: %+v", stored)
+			}
+			if len(sched.added) != 0 {
+				t.Fatal("scheduler must not be touched by a rejected patch")
+			}
+		})
+	}
+}
+
+func TestDeleteJob(t *testing.T) {
+	mux, store, logs, sched := newTestEnvSched(t)
+	seedJob(t, store)
+	rel := logs.RelPath("j", "r1")
+	f, err := logs.Create(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	if rec := do(mux, http.MethodDelete, "/jobs/j", ""); rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
+		t.Fatalf("status = %d, body %q", rec.Code, rec.Body)
+	}
+	if len(sched.removed) != 1 || sched.removed[0] != "j" {
+		t.Fatalf("scheduler removed = %v", sched.removed)
+	}
+	if _, err := store.GetJob(context.Background(), "j"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("job still stored: %v", err)
+	}
+	if out, _, err := logs.Read(rel, 10); err != nil || out != "" {
+		t.Fatalf("log file should be gone (out=%q, err=%v)", out, err)
+	}
+	if _, err := logs.root.Stat("j"); err == nil {
+		t.Fatal("job log directory should be removed")
+	}
+
+	if rec := do(mux, http.MethodDelete, "/jobs/j", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("second delete status = %d", rec.Code)
+	}
+	if rec := do(mux, http.MethodGet, "/jobs/j/logs", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("logs of deleted job status = %d", rec.Code)
 	}
 }

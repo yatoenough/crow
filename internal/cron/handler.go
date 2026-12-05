@@ -20,9 +20,11 @@ const (
 	maxOutputBytes = 64 << 10
 )
 
-// JobScheduler is what the handler needs to start running newly registered jobs.
+// JobScheduler is what the handler needs to keep running jobs in sync with the store.
 type JobScheduler interface {
+	// Add schedules a job, replacing its previous schedule.
 	Add(job Job) error
+	Remove(jobID string)
 }
 
 type Handler struct {
@@ -39,6 +41,8 @@ func NewHandler(store Store, sched JobScheduler, logs *LogFiles, log *slog.Logge
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /jobs", h.create)
 	mux.HandleFunc("GET /jobs", h.list)
+	mux.HandleFunc("PATCH /jobs/{id}", h.patch)
+	mux.HandleFunc("DELETE /jobs/{id}", h.delete)
 	mux.HandleFunc("GET /jobs/{id}/logs", h.logsOf)
 }
 
@@ -48,14 +52,22 @@ type createRequest struct {
 	Command  string `json:"command"`
 }
 
-func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
+// decodeBody reads a size-limited JSON body that may only contain known fields.
+// It writes the 400 response itself and reports false on failure.
+func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-
-	var req createRequest
-	if err := dec.Decode(&req); err != nil {
+	if err := dec.Decode(v); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return false
+	}
+	return true
+}
+
+func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
+	var req createRequest
+	if !decodeBody(w, r, &req) {
 		return
 	}
 
@@ -113,6 +125,92 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
 }
 
+// patchRequest holds only the fields the caller wants to change.
+type patchRequest struct {
+	Name     *string `json:"name"`
+	Schedule *string `json:"schedule"`
+	Command  *string `json:"command"`
+}
+
+func (h *Handler) patch(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	var req patchRequest
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if req.Name == nil && req.Schedule == nil && req.Command == nil {
+		writeError(w, http.StatusBadRequest, "provide at least one of name, schedule, command")
+		return
+	}
+
+	job, err := h.store.GetJob(r.Context(), id)
+	if err != nil {
+		h.writeStoreError(w, r, "get job", id, err)
+		return
+	}
+
+	fields := []struct {
+		name string
+		in   *string
+		out  *string
+	}{
+		{"name", req.Name, &job.Name},
+		{"schedule", req.Schedule, &job.Schedule},
+		{"command", req.Command, &job.Command},
+	}
+	for _, f := range fields {
+		if f.in == nil {
+			continue
+		}
+		v := strings.TrimSpace(*f.in)
+		if v == "" {
+			writeError(w, http.StatusBadRequest, f.name+" must not be empty")
+			return
+		}
+		*f.out = v
+	}
+	if req.Schedule != nil {
+		if _, err := scheduleParser.Parse(job.Schedule); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid schedule: "+err.Error())
+			return
+		}
+	}
+
+	if err := h.store.UpdateJob(r.Context(), job); err != nil {
+		h.writeStoreError(w, r, "update job", id, err)
+		return
+	}
+	if err := h.sched.Add(job); err != nil {
+		h.log.ErrorContext(r.Context(), "reschedule job", "job_id", id, "err", err)
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (h *Handler) delete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	if err := h.store.DeleteJob(r.Context(), id); err != nil {
+		h.writeStoreError(w, r, "delete job", id, err)
+		return
+	}
+	h.sched.Remove(id)
+	if err := h.logs.RemoveJob(id); err != nil {
+		h.log.WarnContext(r.Context(), "remove job logs", "job_id", id, "err", err)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// writeStoreError maps ErrNotFound to 404 and anything else to a logged 500.
+func (h *Handler) writeStoreError(w http.ResponseWriter, r *http.Request, op, jobID string, err error) {
+	if errors.Is(err, ErrNotFound) {
+		writeError(w, http.StatusNotFound, "job not found")
+		return
+	}
+	h.log.ErrorContext(r.Context(), op, "job_id", jobID, "err", err)
+	writeError(w, http.StatusInternalServerError, "internal error")
+}
+
 type runResponse struct {
 	Run
 	Output          string `json:"output"`
@@ -132,12 +230,7 @@ func (h *Handler) logsOf(w http.ResponseWriter, r *http.Request) {
 
 	id := r.PathValue("id")
 	if _, err := h.store.GetJob(r.Context(), id); err != nil {
-		if errors.Is(err, ErrNotFound) {
-			writeError(w, http.StatusNotFound, "job not found")
-			return
-		}
-		h.log.ErrorContext(r.Context(), "get job", "job_id", id, "err", err)
-		writeError(w, http.StatusInternalServerError, "internal error")
+		h.writeStoreError(w, r, "get job", id, err)
 		return
 	}
 
