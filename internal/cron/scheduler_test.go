@@ -237,12 +237,12 @@ func TestSchedulerAddReplacesAndRemoveClears(t *testing.T) {
 	if err := f.sched.Add(job); err == nil {
 		t.Fatal("invalid schedule should be rejected")
 	}
-	if n := len(f.sched.cron.Entries()); n != 1 || !f.sched.isScheduled("j7") {
+	if n := len(f.sched.cron.Entries()); n != 1 || !f.sched.isKnown("j7") {
 		t.Fatalf("a rejected Add must keep the old schedule (entries=%d)", n)
 	}
 
 	f.sched.Remove("j7")
-	if n := len(f.sched.cron.Entries()); n != 0 || f.sched.isScheduled("j7") {
+	if n := len(f.sched.cron.Entries()); n != 0 || f.sched.isKnown("j7") {
 		t.Fatalf("entries = %d after Remove", n)
 	}
 }
@@ -328,5 +328,64 @@ func TestSchedulerTriggerWhileStopping(t *testing.T) {
 
 	if err := f.sched.Trigger(job); !errors.Is(err, ErrStopping) {
 		t.Fatalf("Trigger = %v, want ErrStopping", err)
+	}
+}
+
+func TestSchedulerPausedJobs(t *testing.T) {
+	f := newSched(t, SchedulerConfig{})
+	job := Job{ID: "j10", Schedule: "@yearly", Command: "echo manual"}
+
+	if err := f.sched.Add(job); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.sched.cron.Entries()); n != 1 {
+		t.Fatalf("scheduled job: entries = %d, want 1", n)
+	}
+
+	job.Paused = true
+	if err := f.sched.Add(job); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.sched.cron.Entries()); n != 0 || !f.sched.isKnown("j10") {
+		t.Fatalf("paused job: entries = %d, known = %v; want 0 and true", n, f.sched.isKnown("j10"))
+	}
+
+	// Paused jobs can still be run by hand.
+	if err := f.sched.Trigger(job); err != nil {
+		t.Fatalf("Trigger on a paused job: %v", err)
+	}
+	f.waitFinished(t, "j10", 1)
+
+	job.Paused = false
+	if err := f.sched.Add(job); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.sched.cron.Entries()); n != 1 {
+		t.Fatalf("resumed job: entries = %d, want 1", n)
+	}
+
+	// Removing a paused job must not touch cron entries that don't exist.
+	job.Paused = true
+	_ = f.sched.Add(job)
+	f.sched.Remove("j10")
+	if f.sched.isKnown("j10") || len(f.sched.cron.Entries()) != 0 {
+		t.Fatal("Remove should clear a paused job")
+	}
+}
+
+func TestSchedulerPauseLetsRunFinish(t *testing.T) {
+	f := newSched(t, SchedulerConfig{})
+	job := Job{ID: "j11", Schedule: "@yearly", Command: "sleep 0.4; echo finished"}
+	f.enqueue(job)
+	time.Sleep(150 * time.Millisecond) // running now
+
+	job.Paused = true
+	if err := f.sched.Add(job); err != nil {
+		t.Fatal(err)
+	}
+
+	r := f.waitFinished(t, "j11", 1)[0]
+	if r.Status != RunSucceeded {
+		t.Fatalf("pausing must not kill a run in progress: %+v", r)
 	}
 }

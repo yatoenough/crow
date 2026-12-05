@@ -48,7 +48,7 @@ type Scheduler struct {
 
 	mu       sync.Mutex
 	inflight map[string]struct{}
-	entries  map[string]robfigcron.EntryID // scheduled jobs
+	jobs     map[string]robfigcron.EntryID // every known job; entry 0 means paused (no cron entry)
 	running  map[string]context.CancelFunc // cancels the active run of a job
 	stopping bool
 }
@@ -65,7 +65,7 @@ func NewScheduler(store Store, logs *LogFiles, log *slog.Logger, cfg SchedulerCo
 		baseCtx:  ctx,
 		cancel:   cancel,
 		inflight: make(map[string]struct{}),
-		entries:  make(map[string]robfigcron.EntryID),
+		jobs:     make(map[string]robfigcron.EntryID),
 		running:  make(map[string]context.CancelFunc),
 	}
 }
@@ -96,36 +96,41 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	return nil
 }
 
-// Add schedules a job, replacing its previous schedule if it already has one.
-// If the new schedule is invalid the old one stays in place.
+// Add registers a job, replacing its previous registration. A scheduled job gets a
+// cron entry; a paused one is only remembered, so it can still be triggered by hand.
+// If the new schedule is invalid the old registration stays in place.
 // It is safe to call while the scheduler is running.
 func (s *Scheduler) Add(job Job) error {
-	id, err := s.cron.AddFunc(job.Schedule, func() { s.enqueue(job) })
-	if err != nil {
-		return err
+	var id robfigcron.EntryID // 0 for a paused job
+	if !job.Paused {
+		var err error
+		id, err = s.cron.AddFunc(job.Schedule, func() { s.enqueue(job) })
+		if err != nil {
+			return err
+		}
 	}
 
 	s.mu.Lock()
-	old, replaced := s.entries[job.ID]
-	s.entries[job.ID] = id
+	old, known := s.jobs[job.ID]
+	s.jobs[job.ID] = id
 	s.mu.Unlock()
 
-	if replaced {
+	if known && old != 0 {
 		s.cron.Remove(old)
 	}
 	return nil
 }
 
-// Remove unschedules a job and cancels its run if one is active. Runs of the job
+// Remove forgets a job and cancels its run if one is active. Runs of the job
 // that are already queued are skipped.
 func (s *Scheduler) Remove(jobID string) {
 	s.mu.Lock()
-	id, scheduled := s.entries[jobID]
-	delete(s.entries, jobID)
+	id := s.jobs[jobID]
+	delete(s.jobs, jobID)
 	cancel := s.running[jobID]
 	s.mu.Unlock()
 
-	if scheduled {
+	if id != 0 {
 		s.cron.Remove(id)
 	}
 	if cancel != nil {
@@ -133,10 +138,11 @@ func (s *Scheduler) Remove(jobID string) {
 	}
 }
 
-func (s *Scheduler) isScheduled(jobID string) bool {
+// isKnown reports whether the job is registered, paused or not.
+func (s *Scheduler) isKnown(jobID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, ok := s.entries[jobID]
+	_, ok := s.jobs[jobID]
 	return ok
 }
 
@@ -175,7 +181,7 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 	}
 }
 
-// Trigger queues one run of a scheduled job right now, outside its cron schedule.
+// Trigger queues one run of a registered job right now, even if it is paused,, outside its cron schedule.
 // It fails with ErrAlreadyActive, ErrQueueFull, ErrStopping or ErrNotFound.
 func (s *Scheduler) Trigger(job Job) error {
 	return s.tryEnqueue(job)
@@ -199,7 +205,7 @@ func (s *Scheduler) tryEnqueue(job Job) error {
 	if s.stopping {
 		return ErrStopping
 	}
-	if _, scheduled := s.entries[job.ID]; !scheduled {
+	if _, known := s.jobs[job.ID]; !known {
 		return ErrNotFound
 	}
 	if _, busy := s.inflight[job.ID]; busy {
@@ -233,7 +239,7 @@ func (s *Scheduler) isStopping() bool {
 }
 
 func (s *Scheduler) execute(job Job) {
-	if !s.isScheduled(job.ID) {
+	if !s.isKnown(job.ID) {
 		return // deleted while it waited in the queue
 	}
 
