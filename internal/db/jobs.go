@@ -9,16 +9,21 @@ import (
 	"github.com/yatoenough/crow/internal/cron"
 )
 
+// jobColumns includes the newest run's status and start time, taken from job_runs.
+const jobColumns = `id, name, schedule, command, created_at, paused,
+	(SELECT status FROM job_runs r WHERE r.job_id = jobs.id ORDER BY started_at DESC, id DESC LIMIT 1),
+	(SELECT started_at FROM job_runs r WHERE r.job_id = jobs.id ORDER BY started_at DESC, id DESC LIMIT 1)`
+
 func (d *DB) CreateJob(ctx context.Context, job cron.Job) error {
 	_, err := d.sql.ExecContext(ctx,
-		`INSERT INTO jobs (id, name, schedule, command, created_at) VALUES (?, ?, ?, ?, ?)`,
-		job.ID, job.Name, job.Schedule, job.Command, job.CreatedAt.UnixMilli())
+		`INSERT INTO jobs (id, name, schedule, command, created_at, paused) VALUES (?, ?, ?, ?, ?, ?)`,
+		job.ID, job.Name, job.Schedule, job.Command, job.CreatedAt.UnixMilli(), job.Paused)
 	return err
 }
 
 func (d *DB) GetJob(ctx context.Context, id string) (cron.Job, error) {
 	row := d.sql.QueryRowContext(ctx,
-		`SELECT id, name, schedule, command, created_at FROM jobs WHERE id = ?`, id)
+		`SELECT `+jobColumns+` FROM jobs WHERE id = ?`, id)
 	job, err := scanJob(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return cron.Job{}, cron.ErrNotFound
@@ -28,7 +33,7 @@ func (d *DB) GetJob(ctx context.Context, id string) (cron.Job, error) {
 
 func (d *DB) ListJobs(ctx context.Context) ([]cron.Job, error) {
 	rows, err := d.sql.QueryContext(ctx,
-		`SELECT id, name, schedule, command, created_at FROM jobs ORDER BY created_at, id`)
+		`SELECT `+jobColumns+` FROM jobs ORDER BY created_at, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -49,6 +54,14 @@ func (d *DB) UpdateJob(ctx context.Context, job cron.Job) error {
 	res, err := d.sql.ExecContext(ctx,
 		`UPDATE jobs SET name = ?, schedule = ?, command = ? WHERE id = ?`,
 		job.Name, job.Schedule, job.Command, job.ID)
+	if err != nil {
+		return err
+	}
+	return requireAffected(res)
+}
+
+func (d *DB) SetPaused(ctx context.Context, id string, paused bool) error {
+	res, err := d.sql.ExecContext(ctx, `UPDATE jobs SET paused = ? WHERE id = ?`, paused, id)
 	if err != nil {
 		return err
 	}
@@ -80,12 +93,22 @@ type scanner interface {
 
 func scanJob(s scanner) (cron.Job, error) {
 	var (
-		job     cron.Job
-		created int64
+		job        cron.Job
+		created    int64
+		lastStatus sql.NullString
+		lastAt     sql.NullInt64
 	)
-	if err := s.Scan(&job.ID, &job.Name, &job.Schedule, &job.Command, &created); err != nil {
+	if err := s.Scan(&job.ID, &job.Name, &job.Schedule, &job.Command, &created, &job.Paused, &lastStatus, &lastAt); err != nil {
 		return cron.Job{}, err
 	}
 	job.CreatedAt = time.UnixMilli(created).UTC()
+	if lastStatus.Valid {
+		st := cron.RunStatus(lastStatus.String)
+		job.LastRunStatus = &st
+	}
+	if lastAt.Valid {
+		t := time.UnixMilli(lastAt.Int64).UTC()
+		job.LastRunAt = &t
+	}
 	return job, nil
 }

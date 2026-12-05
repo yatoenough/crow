@@ -14,6 +14,8 @@ type Store interface {
 	ListJobs(ctx context.Context) ([]Job, error)
 	// UpdateJob rewrites name, schedule and command of an existing job.
 	UpdateJob(ctx context.Context, job Job) error
+	// SetPaused pauses or resumes a job.
+	SetPaused(ctx context.Context, id string, paused bool) error
 	// DeleteJob removes a job and, by cascade, its runs.
 	DeleteJob(ctx context.Context, id string) error
 

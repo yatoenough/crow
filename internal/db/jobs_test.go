@@ -108,3 +108,73 @@ func TestUpdateAndDeleteJob(t *testing.T) {
 		t.Fatalf("second delete = %v", err)
 	}
 }
+
+func TestPausedAndLastRun(t *testing.T) {
+	ctx := context.Background()
+	d := openTest(t)
+	base := time.Now().UTC().Truncate(time.Millisecond)
+	if err := d.CreateJob(ctx, cron.Job{ID: "j", Name: "j", Schedule: "@daily", Command: "true", CreatedAt: base}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := d.GetJob(ctx, "j")
+	if got.Paused || got.LastRunStatus != nil || got.LastRunAt != nil {
+		t.Fatalf("fresh job: %+v", got)
+	}
+
+	// Two runs; the newer one must win, whatever order they were inserted in.
+	newer := cron.Run{ID: "b", JobID: "j", Status: cron.RunRunning, StartedAt: base.Add(time.Minute)}
+	older := cron.Run{ID: "a", JobID: "j", Status: cron.RunRunning, StartedAt: base}
+	for _, r := range []cron.Run{newer, older} {
+		if err := d.CreateRun(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = d.FinishRun(ctx, "a", cron.RunSucceeded, nil, "", base)
+	_ = d.FinishRun(ctx, "b", cron.RunFailed, nil, "boom", base)
+
+	got, _ = d.GetJob(ctx, "j")
+	if got.LastRunStatus == nil || *got.LastRunStatus != cron.RunFailed || got.LastRunAt == nil || !got.LastRunAt.Equal(newer.StartedAt) {
+		t.Fatalf("last run = %v at %v", got.LastRunStatus, got.LastRunAt)
+	}
+	list, _ := d.ListJobs(ctx)
+	if len(list) != 1 || list[0].LastRunStatus == nil || *list[0].LastRunStatus != cron.RunFailed {
+		t.Fatalf("ListJobs last run: %+v", list)
+	}
+
+	if err := d.SetPaused(ctx, "j", true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = d.GetJob(ctx, "j"); !got.Paused {
+		t.Fatal("job should be paused")
+	}
+	if err := d.SetPaused(ctx, "j", false); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = d.GetJob(ctx, "j"); got.Paused {
+		t.Fatal("job should be resumed")
+	}
+	if err := d.SetPaused(ctx, "nope", true); !errors.Is(err, cron.ErrNotFound) {
+		t.Fatalf("SetPaused missing = %v", err)
+	}
+}
+
+func TestCreatePausedJobAndMigrationKeepsOldJobs(t *testing.T) {
+	ctx := context.Background()
+	d := openTest(t)
+	if err := d.CreateJob(ctx, cron.Job{ID: "p", Name: "p", Schedule: "@daily", Command: "true", CreatedAt: time.Now(), Paused: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := d.GetJob(ctx, "p"); !got.Paused {
+		t.Fatal("job created paused should stay paused")
+	}
+
+	// A row written before migration 0002 (no paused column value) defaults to scheduled.
+	if _, err := d.sql.ExecContext(ctx,
+		`INSERT INTO jobs (id, name, schedule, command, created_at) VALUES ('old', 'old', '@daily', 'true', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := d.GetJob(ctx, "old"); got.Paused {
+		t.Fatal("pre-existing jobs must default to scheduled")
+	}
+}

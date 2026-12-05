@@ -131,10 +131,38 @@ func (f *fakeStore) GetJob(_ context.Context, id string) (Job, error) {
 	defer f.mu.Unlock()
 	for _, j := range f.jobs {
 		if j.ID == id {
-			return j, nil
+			return f.withLastRun(j), nil
 		}
 	}
 	return Job{}, ErrNotFound
+}
+
+// withLastRun fills the last-run fields from the newest run. Callers hold f.mu.
+func (f *fakeStore) withLastRun(j Job) Job {
+	var newest *Run
+	for i := range f.runs {
+		r := &f.runs[i]
+		if r.JobID == j.ID && (newest == nil || r.StartedAt.After(newest.StartedAt)) {
+			newest = r
+		}
+	}
+	if newest != nil {
+		st, at := newest.Status, newest.StartedAt
+		j.LastRunStatus, j.LastRunAt = &st, &at
+	}
+	return j
+}
+
+func (f *fakeStore) SetPaused(_ context.Context, id string, paused bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.jobs {
+		if f.jobs[i].ID == id {
+			f.jobs[i].Paused = paused
+			return nil
+		}
+	}
+	return ErrNotFound
 }
 
 func (f *fakeStore) UpdateJob(_ context.Context, job Job) error {
@@ -164,7 +192,11 @@ func (f *fakeStore) DeleteJob(_ context.Context, id string) error {
 func (f *fakeStore) ListJobs(context.Context) ([]Job, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]Job(nil), f.jobs...), nil
+	out := make([]Job, 0, len(f.jobs))
+	for _, j := range f.jobs {
+		out = append(out, f.withLastRun(j))
+	}
+	return out, nil
 }
 
 func newTestEnv(t *testing.T) (*http.ServeMux, *fakeStore, *LogFiles) {

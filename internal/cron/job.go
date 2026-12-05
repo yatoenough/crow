@@ -8,6 +8,11 @@ type Job struct {
 	Schedule  string    `json:"schedule"`
 	Command   string    `json:"command"`
 	CreatedAt time.Time `json:"created_at"`
+
+	Paused bool `json:"-"`
+	// LastRunStatus and LastRunAt describe the newest run; nil until the job has run.
+	LastRunStatus *RunStatus `json:"-"`
+	LastRunAt     *time.Time `json:"-"`
 }
 
 type RunStatus string
