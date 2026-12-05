@@ -43,6 +43,9 @@ func NewHandler(store Store, sched JobScheduler, logs *LogFiles, log *slog.Logge
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /jobs", h.create)
 	mux.HandleFunc("GET /jobs", h.list)
+	mux.HandleFunc("GET /jobs/{id}", h.get)
+	mux.HandleFunc("POST /jobs/{id}/pause", h.pause)
+	mux.HandleFunc("POST /jobs/{id}/resume", h.resume)
 	mux.HandleFunc("PATCH /jobs/{id}", h.patch)
 	mux.HandleFunc("DELETE /jobs/{id}", h.delete)
 	mux.HandleFunc("POST /jobs/{id}/run", h.run)
@@ -53,6 +56,63 @@ type createRequest struct {
 	Name     string `json:"name"`
 	Schedule string `json:"schedule"`
 	Command  string `json:"command"`
+}
+
+const (
+	statusScheduled = "scheduled"
+	statusPaused    = "paused"
+)
+
+// jobResponse is what the API returns for a paused job.
+type jobResponse struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Schedule  string    `json:"schedule"`
+	Command   string    `json:"command"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+
+	LastRunStatus *RunStatus `json:"last_run_status"`
+	LastRunAt     *time.Time `json:"last_run_at"`
+}
+
+// scheduledJobResponse adds next_run_at, which only exists while a job is scheduled.
+type scheduledJobResponse struct {
+	jobResponse
+	NextRunAt *time.Time `json:"next_run_at"`
+}
+
+// toResponse picks the DTO for the job's state, so a paused job has no next_run_at key at all.
+func toResponse(job Job) any {
+	base := jobResponse{
+		ID:            job.ID,
+		Name:          job.Name,
+		Schedule:      job.Schedule,
+		Command:       job.Command,
+		Status:        statusScheduled,
+		CreatedAt:     job.CreatedAt,
+		LastRunStatus: job.LastRunStatus,
+		LastRunAt:     job.LastRunAt,
+	}
+	if job.Paused {
+		base.Status = statusPaused
+		return base
+	}
+	return scheduledJobResponse{jobResponse: base, NextRunAt: nextRun(job.Schedule)}
+}
+
+// nextRun is the next time the schedule fires, in UTC; nil if it never does.
+func nextRun(schedule string) *time.Time {
+	sched, err := scheduleParser.Parse(schedule)
+	if err != nil {
+		return nil
+	}
+	next := sched.Next(time.Now())
+	if next.IsZero() {
+		return nil
+	}
+	next = next.UTC()
+	return &next
 }
 
 // decodeBody reads a size-limited JSON body that may only contain known fields.
@@ -112,7 +172,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Location", "/jobs/"+job.ID)
-	writeJSON(w, http.StatusCreated, job)
+	writeJSON(w, http.StatusCreated, toResponse(job))
 }
 
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
@@ -122,10 +182,42 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	if jobs == nil {
-		jobs = []Job{}
+	out := make([]any, 0, len(jobs))
+	for _, job := range jobs {
+		out = append(out, toResponse(job))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": out})
+}
+
+func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	job, err := h.store.GetJob(r.Context(), id)
+	if err != nil {
+		h.writeStoreError(w, r, "get job", id, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toResponse(job))
+}
+
+func (h *Handler) pause(w http.ResponseWriter, r *http.Request)  { h.setPaused(w, r, true) }
+func (h *Handler) resume(w http.ResponseWriter, r *http.Request) { h.setPaused(w, r, false) }
+
+// setPaused is idempotent: pausing a paused job (or resuming a scheduled one) just returns it.
+func (h *Handler) setPaused(w http.ResponseWriter, r *http.Request, paused bool) {
+	id := r.PathValue("id")
+	if err := h.store.SetPaused(r.Context(), id, paused); err != nil {
+		h.writeStoreError(w, r, "set paused", id, err)
+		return
+	}
+	job, err := h.store.GetJob(r.Context(), id)
+	if err != nil {
+		h.writeStoreError(w, r, "get job", id, err)
+		return
+	}
+	if err := h.sched.Add(job); err != nil {
+		h.log.ErrorContext(r.Context(), "reschedule job", "job_id", id, "err", err)
+	}
+	writeJSON(w, http.StatusOK, toResponse(job))
 }
 
 // patchRequest holds only the fields the caller wants to change.
@@ -187,7 +279,7 @@ func (h *Handler) patch(w http.ResponseWriter, r *http.Request) {
 	if err := h.sched.Add(job); err != nil {
 		h.log.ErrorContext(r.Context(), "reschedule job", "job_id", id, "err", err)
 	}
-	writeJSON(w, http.StatusOK, job)
+	writeJSON(w, http.StatusOK, toResponse(job))
 }
 
 func (h *Handler) delete(w http.ResponseWriter, r *http.Request) {

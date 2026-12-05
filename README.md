@@ -47,10 +47,15 @@ Environment variables (or a `.env` file in the working directory). See `.example
 curl -XPOST localhost:8080/jobs -d '{"name":"backup","schedule":"0 3 * * *","command":"tar czf /tmp/b.tgz ~/docs"}'
 
 curl localhost:8080/jobs                      # list jobs
+curl localhost:8080/jobs/<id>                 # one job
 curl 'localhost:8080/jobs/<id>/logs?limit=5'  # most recent runs (default 10, max 100), newest first, with output
 
 # change one or more of name / schedule / command; fields you leave out stay as they are
 curl -XPATCH localhost:8080/jobs/<id> -d '{"schedule":"*/10 * * * *"}'
+
+# pause / resume: a paused job keeps its schedule but never fires on its own (it can still be run by hand)
+curl -XPOST localhost:8080/jobs/<id>/pause
+curl -XPOST localhost:8080/jobs/<id>/resume
 
 # run a job now, outside its schedule (202 once queued; 409 if it is already queued or running)
 curl -XPOST localhost:8080/jobs/<id>/run
@@ -58,6 +63,10 @@ curl -XPOST localhost:8080/jobs/<id>/run
 # delete a job: unschedules it, cancels a run in progress, removes its runs and log files
 curl -XDELETE localhost:8080/jobs/<id>
 ```
+
+Every job in a response has `status` (`scheduled` or `paused`), plus `last_run_status` and
+`last_run_at` (`null` until it has run). Scheduled jobs also have `next_run_at` in UTC; paused jobs
+have no such field.
 
 A job never overlaps with itself: if a run is still going (or queued) when the next tick
 arrives, that tick is skipped. Commands run with `/bin/sh -c` and get `CROW_JOB_ID` and

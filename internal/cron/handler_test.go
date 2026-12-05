@@ -512,3 +512,140 @@ func TestRunJobNowRefusals(t *testing.T) {
 		})
 	}
 }
+
+func seedPaused(t *testing.T, store *fakeStore) {
+	t.Helper()
+	job := Job{ID: "j", Name: "orig", Schedule: "@daily", Command: "echo orig", CreatedAt: time.Now().UTC(), Paused: true}
+	if err := store.CreateJob(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func decodeMap(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+		t.Fatalf("decode %q: %v", rec.Body, err)
+	}
+	return m
+}
+
+func TestGetJob(t *testing.T) {
+	mux, store, _, _ := newTestEnvSched(t)
+	seedJob(t, store)
+
+	rec := do(mux, http.MethodGet, "/jobs/j", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body)
+	}
+	m := decodeMap(t, rec)
+	if m["id"] != "j" || m["status"] != "scheduled" || m["name"] != "orig" {
+		t.Fatalf("unexpected body: %v", m)
+	}
+
+	if rec := do(mux, http.MethodGet, "/jobs/missing", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown job status = %d", rec.Code)
+	}
+}
+
+func TestNextRunOnlyWhileScheduled(t *testing.T) {
+	mux, store, _, _ := newTestEnvSched(t)
+	seedJob(t, store)
+
+	m := decodeMap(t, do(mux, http.MethodGet, "/jobs/j", ""))
+	next, ok := m["next_run_at"].(string)
+	if !ok {
+		t.Fatalf("scheduled job needs next_run_at: %v", m)
+	}
+	at, err := time.Parse(time.RFC3339Nano, next)
+	if err != nil || !at.After(time.Now()) {
+		t.Fatalf("next_run_at = %q (%v), want a future time", next, err)
+	}
+
+	m = decodeMap(t, do(mux, http.MethodPost, "/jobs/j/pause", ""))
+	if _, present := m["next_run_at"]; present {
+		t.Fatalf("paused job must not have a next_run_at key: %v", m)
+	}
+	if m["status"] != "paused" {
+		t.Fatalf("status = %v", m["status"])
+	}
+
+	// The list uses the same DTOs.
+	list := decodeMap(t, do(mux, http.MethodGet, "/jobs", ""))["jobs"].([]any)
+	if _, present := list[0].(map[string]any)["next_run_at"]; present || len(list) != 1 {
+		t.Fatalf("list should hide next_run_at for a paused job: %v", list)
+	}
+}
+
+func TestPauseAndResume(t *testing.T) {
+	mux, store, _, sched := newTestEnvSched(t)
+	seedJob(t, store)
+
+	for i := range 2 { // second call proves idempotence
+		rec := do(mux, http.MethodPost, "/jobs/j/pause", "")
+		if rec.Code != http.StatusOK || decodeMap(t, rec)["status"] != "paused" {
+			t.Fatalf("pause #%d: %d %s", i, rec.Code, rec.Body)
+		}
+	}
+	if last := sched.added[len(sched.added)-1]; !last.Paused {
+		t.Fatalf("scheduler should be told the job is paused: %+v", last)
+	}
+	if stored, _ := store.GetJob(context.Background(), "j"); !stored.Paused {
+		t.Fatal("pause not persisted")
+	}
+
+	for i := range 2 {
+		rec := do(mux, http.MethodPost, "/jobs/j/resume", "")
+		m := decodeMap(t, rec)
+		if rec.Code != http.StatusOK || m["status"] != "scheduled" || m["next_run_at"] == nil {
+			t.Fatalf("resume #%d: %d %s", i, rec.Code, rec.Body)
+		}
+	}
+	if last := sched.added[len(sched.added)-1]; last.Paused {
+		t.Fatalf("scheduler should be told the job is scheduled: %+v", last)
+	}
+
+	for _, action := range []string{"pause", "resume"} {
+		if rec := do(mux, http.MethodPost, "/jobs/missing/"+action, ""); rec.Code != http.StatusNotFound {
+			t.Fatalf("%s unknown job status = %d", action, rec.Code)
+		}
+	}
+}
+
+func TestPatchKeepsPausedJobPaused(t *testing.T) {
+	mux, store, _, sched := newTestEnvSched(t)
+	seedPaused(t, store)
+
+	rec := do(mux, http.MethodPatch, "/jobs/j", `{"name":"renamed"}`)
+	m := decodeMap(t, rec)
+	if rec.Code != http.StatusOK || m["status"] != "paused" || m["name"] != "renamed" {
+		t.Fatalf("patch: %d %s", rec.Code, rec.Body)
+	}
+	if _, present := m["next_run_at"]; present {
+		t.Fatal("paused job must not have next_run_at")
+	}
+	if len(sched.added) != 1 || !sched.added[0].Paused {
+		t.Fatalf("scheduler must keep the job paused: %+v", sched.added)
+	}
+}
+
+func TestJobLastRunFields(t *testing.T) {
+	mux, store, _, _ := newTestEnvSched(t)
+	seedJob(t, store)
+
+	m := decodeMap(t, do(mux, http.MethodGet, "/jobs/j", ""))
+	if v, present := m["last_run_status"]; !present || v != nil {
+		t.Fatalf("last_run_status should be null before any run: %v", m)
+	}
+	if v, present := m["last_run_at"]; !present || v != nil {
+		t.Fatalf("last_run_at should be null before any run: %v", m)
+	}
+
+	started := time.Now().UTC().Truncate(time.Millisecond)
+	_ = store.CreateRun(context.Background(), Run{ID: "r", JobID: "j", Status: RunFailed, StartedAt: started})
+
+	m = decodeMap(t, do(mux, http.MethodGet, "/jobs/j", ""))
+	if m["last_run_status"] != "failed" || m["last_run_at"] == nil {
+		t.Fatalf("last run missing: %v", m)
+	}
+}
