@@ -3,19 +3,26 @@ package server
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/yatoenough/crow/internal/cron"
+	"github.com/yatoenough/crow/internal/middleware"
 )
 
 type Server struct {
 	httpServer *http.Server
 }
 
-func New(addr string, handler http.Handler) *Server {
+func New(addr string, log *slog.Logger, cronHandler *cron.Handler) *Server {
+	mux := http.NewServeMux()
+	cronHandler.RegisterRoutes(mux)
+
 	return &Server{
 		httpServer: &http.Server{
 			Addr:              addr,
-			Handler:           handler,
+			Handler:           middleware.Logging(log)(mux),
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       30 * time.Second,
 			WriteTimeout:      60 * time.Second,

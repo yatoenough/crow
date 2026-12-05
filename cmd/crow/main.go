@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/yatoenough/crow/internal/config"
+	"github.com/yatoenough/crow/internal/cron"
 	"github.com/yatoenough/crow/internal/logger"
 	"github.com/yatoenough/crow/internal/server"
 )
@@ -36,13 +37,15 @@ func run() error {
 		return fmt.Errorf("LOG_LEVEL=%q: %w", cfg.LogLevel, err)
 	}
 
-	slog.SetDefault(logger.NewLogger(cfg.EnvMode, &lvl))
+	log := logger.NewLogger(cfg.EnvMode, &lvl)
+	slog.SetDefault(log)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	addr := fmt.Sprintf(":%d", cfg.Port)
-	srv := server.New(addr, http.NewServeMux())
+	cronHandler := cron.NewHandler(cron.NewMemoryStore(), log)
+	srv := server.New(addr, log, cronHandler)
 
 	errCh := make(chan error, 1)
 	go func() {
