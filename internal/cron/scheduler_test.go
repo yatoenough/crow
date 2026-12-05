@@ -389,3 +389,19 @@ func TestSchedulerPauseLetsRunFinish(t *testing.T) {
 		t.Fatalf("pausing must not kill a run in progress: %+v", r)
 	}
 }
+
+// A delete can land after execute's membership check but before the command starts.
+// Such a run must not start the command or leave a log file behind.
+func TestRunCommandForDeletedJobDoesNothing(t *testing.T) {
+	f := newSched(t, SchedulerConfig{})
+	job := Job{ID: "gone", Command: "echo should-not-run"} // never registered
+	rel := f.logs.RelPath(job.ID, "r1")
+
+	status, code, msg := f.sched.runCommand(job, "r1", rel)
+	if status != RunFailed || code != nil || msg != "job deleted" {
+		t.Fatalf("got %v %v %q", status, code, msg)
+	}
+	if _, err := f.logs.root.Stat(rel); err == nil {
+		t.Fatal("no log file may be created for a deleted job")
+	}
+}

@@ -254,6 +254,10 @@ func (s *Scheduler) execute(job Job) {
 	rel := s.logs.RelPath(job.ID, runID)
 	run := Run{ID: runID, JobID: job.ID, Status: RunRunning, StartedAt: time.Now().UTC(), LogFile: rel}
 	if err := s.store.CreateRun(dbCtx, run); err != nil {
+		if !s.isKnown(job.ID) {
+			s.log.Debug("job deleted before its run started", "job_id", job.ID)
+			return
+		}
 		s.log.Error("create run", "job_id", job.ID, "err", err)
 		return
 	}
@@ -263,6 +267,10 @@ func (s *Scheduler) execute(job Job) {
 	if err := s.store.FinishRun(dbCtx, runID, status, exitCode, errMsg, time.Now().UTC()); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			s.log.Debug("run vanished, job was deleted", "job_id", job.ID, "run_id", runID)
+			// The delete handler may have cleaned up before our log file existed.
+			if err := s.logs.RemoveJob(job.ID); err != nil {
+				s.log.Warn("remove log files of deleted job", "job_id", job.ID, "err", err)
+			}
 			return
 		}
 		s.log.Error("finish run", "job_id", job.ID, "run_id", runID, "err", err)
@@ -273,18 +281,18 @@ func (s *Scheduler) execute(job Job) {
 }
 
 func (s *Scheduler) runCommand(job Job, runID, rel string) (RunStatus, *int, string) {
-	f, err := s.logs.Create(rel)
-	if err != nil {
-		return RunFailed, nil, "create log file: " + err.Error()
-	}
-	defer func() { _ = f.Close() }()
-
 	ctx, cancelTimeout := context.WithTimeout(s.baseCtx, s.cfg.JobTimeout)
 	defer cancelTimeout()
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
+	// Register the cancel handle before touching the disk, and only if the job still
+	// exists: otherwise a delete racing with this run would never reach it.
 	s.mu.Lock()
+	if _, known := s.jobs[job.ID]; !known {
+		s.mu.Unlock()
+		return RunFailed, nil, errJobDeleted.Error()
+	}
 	s.running[job.ID] = func() { cancel(errJobDeleted) }
 	s.mu.Unlock()
 	defer func() {
@@ -292,6 +300,12 @@ func (s *Scheduler) runCommand(job Job, runID, rel string) (RunStatus, *int, str
 		delete(s.running, job.ID)
 		s.mu.Unlock()
 	}()
+
+	f, err := s.logs.Create(rel)
+	if err != nil {
+		return RunFailed, nil, "create log file: " + err.Error()
+	}
+	defer func() { _ = f.Close() }()
 
 	out := newLimitedWriter(f, s.cfg.MaxLogBytes)
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", job.Command) //nolint:gosec // running user-defined commands is the product
