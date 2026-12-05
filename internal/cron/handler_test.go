@@ -117,6 +117,30 @@ func (f *fakeStore) GetJob(_ context.Context, id string) (Job, error) {
 	return Job{}, ErrNotFound
 }
 
+func (f *fakeStore) UpdateJob(_ context.Context, job Job) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.jobs {
+		if f.jobs[i].ID == job.ID {
+			f.jobs[i].Name, f.jobs[i].Schedule, f.jobs[i].Command = job.Name, job.Schedule, job.Command
+			return nil
+		}
+	}
+	return ErrNotFound
+}
+
+func (f *fakeStore) DeleteJob(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.jobs {
+		if f.jobs[i].ID == id {
+			f.jobs = append(f.jobs[:i], f.jobs[i+1:]...)
+			return nil
+		}
+	}
+	return ErrNotFound
+}
+
 func (f *fakeStore) ListJobs(context.Context) ([]Job, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

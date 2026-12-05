@@ -45,6 +45,35 @@ func (d *DB) ListJobs(ctx context.Context) ([]cron.Job, error) {
 	return jobs, rows.Err()
 }
 
+func (d *DB) UpdateJob(ctx context.Context, job cron.Job) error {
+	res, err := d.sql.ExecContext(ctx,
+		`UPDATE jobs SET name = ?, schedule = ?, command = ? WHERE id = ?`,
+		job.Name, job.Schedule, job.Command, job.ID)
+	if err != nil {
+		return err
+	}
+	return requireAffected(res)
+}
+
+func (d *DB) DeleteJob(ctx context.Context, id string) error {
+	res, err := d.sql.ExecContext(ctx, `DELETE FROM jobs WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	return requireAffected(res)
+}
+
+func requireAffected(res sql.Result) error {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return cron.ErrNotFound
+	}
+	return nil
+}
+
 type scanner interface {
 	Scan(dest ...any) error
 }

@@ -77,3 +77,11 @@ func (l *LogFiles) Remove(rel string) error {
 	}
 	return err
 }
+
+// RemoveJob deletes every log file of a job.
+func (l *LogFiles) RemoveJob(jobID string) error {
+	if jobID == "" {
+		return nil
+	}
+	return l.root.RemoveAll(jobID)
+}

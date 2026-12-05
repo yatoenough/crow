@@ -69,3 +69,42 @@ func TestPersistsAcrossReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestUpdateAndDeleteJob(t *testing.T) {
+	ctx := context.Background()
+	d := openTest(t)
+	created := time.Now().UTC().Truncate(time.Millisecond)
+	job := cron.Job{ID: "j", Name: "old", Schedule: "@daily", Command: "true", CreatedAt: created}
+	if err := d.CreateJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+
+	job.Name, job.Schedule, job.Command = "new", "@hourly", "false"
+	job.CreatedAt = created.Add(time.Hour) // must be ignored by UpdateJob
+	if err := d.UpdateJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := d.GetJob(ctx, "j")
+	if got.Name != "new" || got.Schedule != "@hourly" || got.Command != "false" || !got.CreatedAt.Equal(created) {
+		t.Fatalf("after update: %+v", got)
+	}
+	if err := d.UpdateJob(ctx, cron.Job{ID: "nope"}); !errors.Is(err, cron.ErrNotFound) {
+		t.Fatalf("UpdateJob missing = %v", err)
+	}
+
+	if err := d.CreateRun(ctx, cron.Run{ID: "r", JobID: "j", Status: cron.RunRunning, StartedAt: created}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeleteJob(ctx, "j"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.GetJob(ctx, "j"); !errors.Is(err, cron.ErrNotFound) {
+		t.Fatalf("job still there: %v", err)
+	}
+	if runs, _ := d.ListRuns(ctx, "j", 10); len(runs) != 0 {
+		t.Fatalf("runs should cascade-delete, got %+v", runs)
+	}
+	if err := d.DeleteJob(ctx, "j"); !errors.Is(err, cron.ErrNotFound) {
+		t.Fatalf("second delete = %v", err)
+	}
+}

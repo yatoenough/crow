@@ -72,6 +72,17 @@ func (f *schedFixture) waitFinished(t *testing.T, jobID string, n int) []Run {
 	return nil
 }
 
+// enqueue schedules the job (on a schedule that never fires in tests) and queues one run.
+func (f *schedFixture) enqueue(job Job) {
+	if job.Schedule == "" {
+		job.Schedule = "@yearly"
+	}
+	if err := f.sched.Add(job); err != nil {
+		panic(err)
+	}
+	f.sched.enqueue(job)
+}
+
 // waitIdle waits until no job is queued or running (including post-run pruning).
 func (f *schedFixture) waitIdle(t *testing.T) {
 	t.Helper()
@@ -92,7 +103,7 @@ func TestSchedulerRunsJobAndCapturesOutput(t *testing.T) {
 	f := newSched(t, SchedulerConfig{})
 	job := Job{ID: "j1", Command: `echo out; echo err >&2; echo "id=$CROW_JOB_ID"`}
 
-	f.sched.enqueue(job)
+	f.enqueue(job)
 	runs := f.waitFinished(t, "j1", 1)
 
 	r := runs[0]
@@ -112,7 +123,7 @@ func TestSchedulerRunsJobAndCapturesOutput(t *testing.T) {
 
 func TestSchedulerRecordsFailure(t *testing.T) {
 	f := newSched(t, SchedulerConfig{})
-	f.sched.enqueue(Job{ID: "j2", Command: "exit 3"})
+	f.enqueue(Job{ID: "j2", Command: "exit 3"})
 
 	r := f.waitFinished(t, "j2", 1)[0]
 	if r.Status != RunFailed || r.ExitCode == nil || *r.ExitCode != 3 {
@@ -124,7 +135,7 @@ func TestSchedulerTimeoutKillsProcessGroup(t *testing.T) {
 	f := newSched(t, SchedulerConfig{JobTimeout: 200 * time.Millisecond})
 
 	start := time.Now()
-	f.sched.enqueue(Job{ID: "j3", Command: "sleep 30; echo done"})
+	f.enqueue(Job{ID: "j3", Command: "sleep 30; echo done"})
 	r := f.waitFinished(t, "j3", 1)[0]
 
 	if r.Status != RunFailed || !strings.Contains(r.Error, "timed out") {
@@ -139,8 +150,8 @@ func TestSchedulerSkipsOverlappingRuns(t *testing.T) {
 	f := newSched(t, SchedulerConfig{})
 	job := Job{ID: "j4", Command: "sleep 0.3"}
 
-	f.sched.enqueue(job)
-	f.sched.enqueue(job) // still in flight, must be skipped
+	f.enqueue(job)
+	f.enqueue(job) // still in flight, must be skipped
 	f.waitIdle(t)
 
 	if runs, _ := f.store.ListRuns(context.Background(), "j4", 10); len(runs) != 1 {
@@ -154,7 +165,7 @@ func TestSchedulerPrunesOldRunsAndFiles(t *testing.T) {
 
 	var first string
 	for i := range 4 {
-		f.sched.enqueue(job)
+		f.enqueue(job)
 		f.waitIdle(t)
 		if i == 0 {
 			runs, _ := f.store.ListRuns(context.Background(), "j5", 1)
@@ -190,7 +201,7 @@ func TestSchedulerStartAbortsStaleRuns(t *testing.T) {
 
 func TestSchedulerStopKillsRunningJobsAfterDeadline(t *testing.T) {
 	f := newSched(t, SchedulerConfig{})
-	f.sched.enqueue(Job{ID: "j6", Command: "sleep 30; echo done"})
+	f.enqueue(Job{ID: "j6", Command: "sleep 30; echo done"})
 	time.Sleep(200 * time.Millisecond) // let the worker pick it up
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -205,5 +216,64 @@ func TestSchedulerStopKillsRunningJobsAfterDeadline(t *testing.T) {
 	r := f.waitFinished(t, "j6", 1)[0]
 	if r.Status != RunFailed || !strings.Contains(r.Error, "shutdown") {
 		t.Fatalf("run = %+v", r)
+	}
+}
+
+func TestSchedulerAddReplacesAndRemoveClears(t *testing.T) {
+	f := newSched(t, SchedulerConfig{})
+	job := Job{ID: "j7", Schedule: "@yearly", Command: "true"}
+
+	for range 2 {
+		if err := f.sched.Add(job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(f.sched.cron.Entries()); n != 1 {
+		t.Fatalf("entries = %d, want 1 after re-adding the same job", n)
+	}
+
+	job.Schedule = "not a schedule"
+	if err := f.sched.Add(job); err == nil {
+		t.Fatal("invalid schedule should be rejected")
+	}
+	if n := len(f.sched.cron.Entries()); n != 1 || !f.sched.isScheduled("j7") {
+		t.Fatalf("a rejected Add must keep the old schedule (entries=%d)", n)
+	}
+
+	f.sched.Remove("j7")
+	if n := len(f.sched.cron.Entries()); n != 0 || f.sched.isScheduled("j7") {
+		t.Fatalf("entries = %d after Remove", n)
+	}
+}
+
+func TestSchedulerRemoveCancelsRunningJob(t *testing.T) {
+	f := newSched(t, SchedulerConfig{})
+	f.enqueue(Job{ID: "j8", Command: "sleep 30; echo done"})
+	time.Sleep(200 * time.Millisecond) // let it start
+
+	start := time.Now()
+	f.sched.Remove("j8")
+	r := f.waitFinished(t, "j8", 1)[0]
+
+	if r.Status != RunFailed || r.Error != "job deleted" {
+		t.Fatalf("run = %+v", r)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("took %s to cancel", time.Since(start))
+	}
+}
+
+func TestSchedulerSkipsQueuedRunOfRemovedJob(t *testing.T) {
+	// One worker kept busy so the second job waits in the queue.
+	f := newSched(t, SchedulerConfig{Workers: 1})
+	f.enqueue(Job{ID: "busy", Command: "sleep 0.5"})
+	time.Sleep(100 * time.Millisecond)
+
+	f.enqueue(Job{ID: "doomed", Command: "echo should-not-run"})
+	f.sched.Remove("doomed")
+	f.waitIdle(t)
+
+	if runs, _ := f.store.ListRuns(context.Background(), "doomed", 10); len(runs) != 0 {
+		t.Fatalf("removed job ran anyway: %+v", runs)
 	}
 }

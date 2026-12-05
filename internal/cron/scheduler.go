@@ -15,6 +15,8 @@ import (
 
 const killWaitDelay = 5 * time.Second
 
+var errJobDeleted = errors.New("job deleted")
+
 type SchedulerConfig struct {
 	Workers     int
 	QueueSize   int
@@ -40,6 +42,8 @@ type Scheduler struct {
 
 	mu       sync.Mutex
 	inflight map[string]struct{}
+	entries  map[string]robfigcron.EntryID // scheduled jobs
+	running  map[string]context.CancelFunc // cancels the active run of a job
 	stopping bool
 }
 
@@ -55,6 +59,8 @@ func NewScheduler(store Store, logs *LogFiles, log *slog.Logger, cfg SchedulerCo
 		baseCtx:  ctx,
 		cancel:   cancel,
 		inflight: make(map[string]struct{}),
+		entries:  make(map[string]robfigcron.EntryID),
+		running:  make(map[string]context.CancelFunc),
 	}
 }
 
@@ -84,10 +90,48 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	return nil
 }
 
-// Add schedules a job. It is safe to call while the scheduler is running.
+// Add schedules a job, replacing its previous schedule if it already has one.
+// If the new schedule is invalid the old one stays in place.
+// It is safe to call while the scheduler is running.
 func (s *Scheduler) Add(job Job) error {
-	_, err := s.cron.AddFunc(job.Schedule, func() { s.enqueue(job) })
-	return err
+	id, err := s.cron.AddFunc(job.Schedule, func() { s.enqueue(job) })
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	old, replaced := s.entries[job.ID]
+	s.entries[job.ID] = id
+	s.mu.Unlock()
+
+	if replaced {
+		s.cron.Remove(old)
+	}
+	return nil
+}
+
+// Remove unschedules a job and cancels its run if one is active. Runs of the job
+// that are already queued are skipped.
+func (s *Scheduler) Remove(jobID string) {
+	s.mu.Lock()
+	id, scheduled := s.entries[jobID]
+	delete(s.entries, jobID)
+	cancel := s.running[jobID]
+	s.mu.Unlock()
+
+	if scheduled {
+		s.cron.Remove(id)
+	}
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *Scheduler) isScheduled(jobID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.entries[jobID]
+	return ok
 }
 
 // Stop stops scheduling, drops jobs still waiting in the queue and waits for running
@@ -163,6 +207,10 @@ func (s *Scheduler) isStopping() bool {
 }
 
 func (s *Scheduler) execute(job Job) {
+	if !s.isScheduled(job.ID) {
+		return // deleted while it waited in the queue
+	}
+
 	// Bookkeeping must survive shutdown cancelling baseCtx.
 	dbCtx := context.WithoutCancel(s.baseCtx)
 
@@ -181,6 +229,10 @@ func (s *Scheduler) execute(job Job) {
 	status, exitCode, errMsg := s.runCommand(job, runID, rel)
 
 	if err := s.store.FinishRun(dbCtx, runID, status, exitCode, errMsg, time.Now().UTC()); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			s.log.Debug("run vanished, job was deleted", "job_id", job.ID, "run_id", runID)
+			return
+		}
 		s.log.Error("finish run", "job_id", job.ID, "run_id", runID, "err", err)
 	}
 	s.log.Info("job finished", "job_id", job.ID, "run_id", runID, "status", status, "error", errMsg)
@@ -195,8 +247,19 @@ func (s *Scheduler) runCommand(job Job, runID, rel string) (RunStatus, *int, str
 	}
 	defer func() { _ = f.Close() }()
 
-	ctx, cancel := context.WithTimeout(s.baseCtx, s.cfg.JobTimeout)
-	defer cancel()
+	ctx, cancelTimeout := context.WithTimeout(s.baseCtx, s.cfg.JobTimeout)
+	defer cancelTimeout()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	s.mu.Lock()
+	s.running[job.ID] = func() { cancel(errJobDeleted) }
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.running, job.ID)
+		s.mu.Unlock()
+	}()
 
 	out := newLimitedWriter(f, s.cfg.MaxLogBytes)
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", job.Command) //nolint:gosec // running user-defined commands is the product
@@ -218,6 +281,8 @@ func (s *Scheduler) outcome(ctx context.Context, runErr error) (RunStatus, *int,
 	switch {
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		return RunFailed, nil, fmt.Sprintf("timed out after %s", s.cfg.JobTimeout)
+	case errors.Is(context.Cause(ctx), errJobDeleted):
+		return RunFailed, nil, "job deleted"
 	case errors.Is(ctx.Err(), context.Canceled):
 		return RunFailed, nil, "cancelled by shutdown"
 	}

@@ -12,6 +12,10 @@ type Store interface {
 	CreateJob(ctx context.Context, job Job) error
 	GetJob(ctx context.Context, id string) (Job, error)
 	ListJobs(ctx context.Context) ([]Job, error)
+	// UpdateJob rewrites name, schedule and command of an existing job.
+	UpdateJob(ctx context.Context, job Job) error
+	// DeleteJob removes a job and, by cascade, its runs.
+	DeleteJob(ctx context.Context, id string) error
 
 	CreateRun(ctx context.Context, run Run) error
 	FinishRun(ctx context.Context, id string, status RunStatus, exitCode *int, errMsg string, finishedAt time.Time) error
